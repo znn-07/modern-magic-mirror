@@ -86,7 +86,7 @@ def gemini_chat(system_instruction, user_message, history=None):
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         temperature=0.7,
-        max_output_tokens=300,
+        max_output_tokens=500,
     )
     contents = []
     for turn in history or []:
@@ -1665,6 +1665,35 @@ def compact_dialogue_context(context):
         f"相關單字卡：{eng_cards}"
     )
 
+def _weather_wear_rain_tip(context):
+    cond = str(context.get("condition") or "")
+    rain = number(context.get("rain_prob"), 0)
+    feels = context.get("feels_like")
+    temp = number(feels if feels is not None else context.get("temperature"), 22)
+    diff = number(context.get("max"), temp) - number(context.get("min"), temp)
+
+    if any(k in cond for k in ("雨", "雷")) or rain >= 50:
+        rain_tip = "正在下雨，出門務必帶傘並留意路滑" if "雨" in cond else f"降雨機率 {speech_number(rain)}%，出門記得帶傘"
+    elif rain >= 30:
+        rain_tip = f"降雨機率 {speech_number(rain)}%，建議隨身帶把折疊傘備用"
+    else:
+        rain_tip = "降雨機率低，不用特別帶傘"
+
+    if temp <= 14:
+        wear_tip = "天氣偏冷，建議穿厚外套或羽絨衣加強保暖"
+    elif temp <= 18:
+        wear_tip = "體感偏涼，適合長袖搭配防風外套或針織衫"
+    elif temp <= 23:
+        wear_tip = "氣候舒適微涼，穿薄長袖或加件薄外套剛好"
+    elif temp <= 28:
+        wear_tip = "天氣溫暖，穿短袖或透氣上衣即可"
+    else:
+        wear_tip = "天氣炎熱，建議穿輕薄透氣衣物並注意防曬補水"
+
+    if diff >= 7 and temp > 16:
+        wear_tip += "，早晚溫差較大採洋蔥式穿搭最保險"
+
+    return f"{rain_tip}；{wear_tip}。"
 
 def fallback_dialogue_reply(question, context):
     q = question or ""
@@ -1838,12 +1867,22 @@ def fallback_dialogue_reply(question, context):
         return f"室內現在 {speech_number(indoor_t)} 度，濕度 {speech_number(indoor_h)}%。"
 
     if re.search(r"雨|傘", q):
-        return f"{city}今天降雨機率大約 {speech_number(rain)}%。" + ("出門記得帶傘。" if (rain or 0) >= 30 else "看起來不太需要帶傘。")
+        return f"{city}今天降雨機率大約 {speech_number(rain)}%，{_weather_wear_rain_tip(context)}"
+
+    if re.search(r"穿|衣服|外套|穿搭", q):
+        feels_txt = f"，體感 {speech_number(feels)} 度" if feels is not None else ""
+        return f"{city}現在{cond}、氣溫 {speech_number(temp)} 度{feels_txt}。{_weather_wear_rain_tip(context)}"
 
     if re.search(r"天氣|氣溫|幾度|冷|熱|溫度", q):
-        feels_txt = f"，體感 {speech_number(feels)} 度" if feels is not None else ""
-        return f"{city}現在{cond}，氣溫 {speech_number(temp)} 度{feels_txt}，高低溫 {speech_number(max_t)} 到 {speech_number(min_t)} 度。"
-
+        feels_txt = f"（體感 {speech_number(feels)} 度）" if feels is not None else ""
+        return (
+            f"{city}現在{cond}，氣溫 {speech_number(temp)} 度{feels_txt}，"
+            f"高低溫 {speech_number(max_t)} 到 {speech_number(min_t)} 度。"
+            f"相對濕度 {speech_number(context.get('humidity'))}%，"
+            f"風速 {speech_number(context.get('wind_speed'))} 公里、最大陣風 {speech_number(context.get('gust_peak'))} 公里，"
+            f"降雨機率 {speech_number(rain)}%，今日日出 {context.get('sunrise') or '--:--'}、日落 {context.get('sunset') or '--:--'}。"
+            f"{_weather_wear_rain_tip(context)}"
+        )
     return "我可以幫你查天氣細節、逐時預報、空氣品質與紫外線、舒適度、系統狀態、今天行程、最新新聞或每日英文學習，你想了解哪一個呢？"
 
 
@@ -1868,6 +1907,7 @@ def rewrite_dialogue_with_ai(question, context, weather_data=None, agenda=None, 
 - 問「科技/國際/台灣新聞」或「最新新聞」時，必須引用新聞對應類別的標題，絕對不要改答天氣。
 - 一般知識或閒聊可用你的知識自然回答；只回答問題，不要硬塞無關的天氣或行程。
 - 問「今晚」只看 18:00 後，問「早上」只看 05:00-11:59，問「下午」只看 12:00-17:59。
+- 問「今天天氣如何」或整體天氣狀況時，回答放寬為 3~4 句，完整包含：天氣狀況、目前氣溫與體感溫度、高低溫、相對濕度、風速與最大陣風、降雨機率、日出與日落時間，並在最後給出一句具體的穿衣建議與帶傘提醒。
 - 務必用 2~3 句簡潔、親切、自然的口語回答，適合直接語音播放。"""
     if gemini_client() is not None:
         try:
