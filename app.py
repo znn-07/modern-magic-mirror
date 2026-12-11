@@ -253,41 +253,45 @@ def _fetch_taiwan_aqi(city_name, lat=None, lon=None):
             app.logger.warning("MOENV AQI fetch failed: %s", error)
 
     target = city_name.replace("臺", "台")
-    matched = [
-        r for r in records
-        if str(r.get("county") or "").replace("臺", "台") == target
-        and str(r.get("aqi") or "").isdigit()
-    ]
+    matched = []
+    for r in records:
+        county = str(r.get("County") or r.get("county") or "").replace("臺", "台")
+        aqi_raw = r.get("AQI") or r.get("aqi")
+        if county == target and _is_num(aqi_raw) and float(aqi_raw) > 0:
+            matched.append(r)
+
     if matched:
-        aqi = round(sum(float(r["aqi"]) for r in matched) / len(matched), 1)
-        pm25_vals = [float(r["pm2.5"]) for r in matched if _is_num(r.get("pm2.5"))]
-        pm10_vals = [float(r["pm10"]) for r in matched if _is_num(r.get("pm10"))]
-        o3_vals = [float(r["o3"]) for r in matched if _is_num(r.get("o3"))]
-        no2_vals = [float(r["no2"]) for r in matched if _is_num(r.get("no2"))]
+        def _avg_col(keys, default):
+            vals = []
+            for r in matched:
+                for k in keys:
+                    if _is_num(r.get(k)) and float(r[k]) >= 0:
+                        vals.append(float(r[k]))
+                        break
+            return round(sum(vals) / len(vals), 1) if vals else default
+
         return {
-            "aqi": aqi,
-            "pm25": round(sum(pm25_vals) / len(pm25_vals), 1) if pm25_vals else 12.0,
-            "pm10": round(sum(pm10_vals) / len(pm10_vals), 1) if pm10_vals else 24.0,
-            "ozone": round(sum(o3_vals) / len(o3_vals), 1) if o3_vals else 35.0,
-            "no2": round(sum(no2_vals) / len(no2_vals), 1) if no2_vals else 10.0,
+            "aqi": _avg_col(["AQI", "aqi"], 38.0),
+            "pm25": _avg_col(["PM2.5", "pm2.5"], 12.0),
+            "pm10": _avg_col(["PM10", "pm10"], 24.0),
+            "ozone": _avg_col(["O3", "o3"], 35.0),
+            "no2": _avg_col(["NO2", "no2"], 10.0),
         }
 
     if lat is not None and lon is not None:
         try:
-            waqi = _fetch_json_loose(WAQI_GEO_URL.format(lat=lat, lon=lon))
-            if waqi.get("status") == "ok":
-                d = waqi.get("data") or {}
-                iaqi = d.get("iaqi") or {}
-                aqi_num = float(d.get("aqi"))
+            air = fetch_json(AIR_URL.format(lat=lat, lon=lon))
+            cur = air.get("current") or {}
+            if _is_num(cur.get("us_aqi")):
                 return {
-                    "aqi": round(aqi_num, 1),
-                    "pm25": round(float((iaqi.get("pm25") or {}).get("v", 12.0)), 1),
-                    "pm10": round(float((iaqi.get("pm10") or {}).get("v", 24.0)), 1),
-                    "ozone": round(float((iaqi.get("o3") or {}).get("v", 35.0)), 1),
-                    "no2": round(float((iaqi.get("no2") or {}).get("v", 10.0)), 1),
+                    "aqi": number(cur.get("us_aqi"), 38.0),
+                    "pm25": number(cur.get("pm2_5"), 12.0),
+                    "pm10": number(cur.get("pm10"), 24.0),
+                    "ozone": number(cur.get("ozone"), 35.0),
+                    "no2": number(cur.get("nitrogen_dioxide"), 10.0),
                 }
         except Exception as error:
-            app.logger.warning("WAQI fallback failed: %s", error)
+            app.logger.warning("Open-Meteo AQI fallback failed: %s", error)
     return None
 
 
