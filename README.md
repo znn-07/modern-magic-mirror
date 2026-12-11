@@ -2,6 +2,24 @@
 
 一款以網頁實作的智慧魔鏡儀表板，整合天氣、空氣品質、行事曆、新聞、每日英文、系統狀態、語音對話與鏡頭人臉偵測，採復古黃銅深色玻璃風格介面。
 
+> 線上示範：<https://modern-magic-mirror.onrender.com/>
+
+## 目錄
+
+- [功能總覽](#功能總覽)
+- [系統架構](#系統架構)
+- [專案結構](#專案結構)
+- [快速開始](#快速開始)
+- [部署（Render）](#部署render)
+- [環境變數](#環境變數)
+- [資料來源與快取](#資料來源與快取)
+- [API](#api)
+- [操作說明](#操作說明)
+- [隱私與注意事項](#隱私與注意事項)
+- [接上真實感測器（擴充）](#接上真實感測器擴充)
+- [常見問題](#常見問題)
+- [開發檢查](#開發檢查)
+
 ## 功能總覽
 
 ### 天氣與環境
@@ -87,6 +105,7 @@ flowchart LR
 | --- | --- |
 | `app.py` | Flask 後端：API 路由、快取、行事曆、新聞、英文、系統狀態、AI 對話/播報 |
 | `index.html` | 前端單頁：儀表板 UI、API 串接、語音辨識/TTS、鏡頭與人臉偵測 |
+| `requirements.txt` | Python 依賴套件 |
 | `README.md` | 專案說明文件 |
 
 ## 快速開始
@@ -102,20 +121,21 @@ flowchart LR
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install flask flask-cors requests google-genai psutil
+pip install -r requirements.txt
 ```
 
 - `google-genai`：選用；未安裝或未設定金鑰時，AI 功能會回退到備援方案。
 - `psutil`：選用；未安裝時系統資源資訊會降級顯示。
+- `gunicorn`：部署用，本機直接執行時不需要。
 
 ### 設定 Gemini（選用）
 
 ```powershell
-$env:GOOGLE_API_KEY = "你的_API_KEY"
+$env:GEMINI_API_KEY = "你的_API_KEY"
 python app.py
 ```
 
-也支援 `GEMINI_API_KEY`（`GOOGLE_API_KEY` 優先）。預設模型為 `gemini-3.5-flash-lite`，可用 `GEMINI_MODEL` 覆寫。
+亦支援 `GOOGLE_API_KEY`。程式**以 `GEMINI_API_KEY` 優先**，未設定時才退回 `GOOGLE_API_KEY`——建議**只設定其中一個**，避免混淆。預設模型為 `gemini-3.5-flash-lite`，可用 `GEMINI_MODEL` 覆寫。
 
 ### 啟動
 
@@ -132,11 +152,27 @@ $env:FLASK_DEBUG = "1"
 python app.py
 ```
 
+## 部署（Render）
+
+目前已部署於 Render：<https://modern-magic-mirror.onrender.com/>
+
+部署設定：
+
+| 項目 | 設定值 |
+| --- | --- |
+| Build Command | `pip install -r requirements.txt` |
+| Start Command | `gunicorn app:app` |
+| Environment Variables | `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`）、`GEMINI_MODEL`（選用） |
+
+- 部署時請使用 `gunicorn app:app`，而非 `python app.py`（後者固定使用 5000 埠）。若需明確綁定，可用 `gunicorn app:app --bind 0.0.0.0:$PORT`。
+- Render 提供 HTTPS，鏡頭/麥克風功能可正常使用。
+- 免費方案閒置一段時間後會休眠，首次喚醒可能較慢。
+
 ## 環境變數
 
 | 變數 | 預設值 | 說明 |
 | --- | --- | --- |
-| `GOOGLE_API_KEY` / `GEMINI_API_KEY` | 無 | Gemini API 金鑰（`GOOGLE_API_KEY` 優先） |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 無 | Gemini API 金鑰（`GEMINI_API_KEY` 優先，建議只設一個） |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini 模型名稱 |
 | `FLASK_DEBUG` | 未設定 | 設為 `1` 啟用 Flask debug 模式 |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | 本機 Ollama 位址（備援） |
@@ -259,7 +295,7 @@ python app.py
 - **鏡頭無法啟動**：確認使用 `localhost`/HTTPS，並允許瀏覽器攝影機權限。
 - **沒有語音或辨識失敗**：確認瀏覽器支援 Web Speech API，並允許麥克風權限（Chrome/Edge 支援較完整）。
 - **語音播到一半停止**：已加入長文保活與寬鬆 watchdog；若仍發生，請確認系統語音引擎/瀏覽器未限制背景播放。
-- **Gemini 無回應**：確認 `GOOGLE_API_KEY` / `GEMINI_API_KEY` 與 `GEMINI_MODEL` 設定正確。
+- **Gemini 無回應**：確認 `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`）與 `GEMINI_MODEL` 設定正確。
 - **Port 被占用**：修改 `app.py` 最後一行的 `port=5000`。
 
 ## 開發檢查
