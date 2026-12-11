@@ -1,8 +1,10 @@
 import json
 import os
 import re
+import ssl
 import threading
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from html import escape
 from zoneinfo import ZoneInfo
@@ -100,6 +102,7 @@ def gemini_chat(system_instruction, user_message, history=None):
         config=config,
     )
     return str(getattr(response, "text", "") or "").strip()
+
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "")
@@ -212,17 +215,35 @@ MOENV_AQI_URL = (
     "https://data.moenv.gov.tw/api/v2/aqx_p_432"
     "?api_key=e8dd42e6-9b8b-43f8-991e-b3dee723a52d&limit=100&format=JSON"
 )
+WAQI_GEO_URL = "https://api.waqi.info/feed/geo:{lat};{lon}/?token=demo"
 _MOENV_CACHE = {"at": 0.0, "records": []}
 
 
-def _fetch_taiwan_aqi(city_name):
+def _fetch_json_loose(url, timeout=8):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, headers={"User-Agent": "ModernMagicMirror/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _is_num(val):
+    try:
+        float(val)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _fetch_taiwan_aqi(city_name, lat=None, lon=None):
     now = time.monotonic()
     with _CACHE_LOCK:
         records = list(_MOENV_CACHE["records"])
         fresh = bool(records) and (now - _MOENV_CACHE["at"] < CACHE_TTL)
     if not fresh:
         try:
-            data = fetch_json(MOENV_AQI_URL)
+            data = _fetch_json_loose(MOENV_AQI_URL)
             records = data.get("records") or []
             if records:
                 with _CACHE_LOCK:
@@ -237,41 +258,49 @@ def _fetch_taiwan_aqi(city_name):
         if str(r.get("county") or "").replace("臺", "台") == target
         and str(r.get("aqi") or "").isdigit()
     ]
-    if not matched:
-        return None
-    # 取該縣市有效測站的平均值
-    aqi = round(sum(float(r["aqi"]) for r in matched) / len(matched), 1)
-    pm25_vals = [float(r["pm2.5"]) for r in matched if _is_num(r.get("pm2.5"))]
-    pm10_vals = [float(r["pm10"]) for r in matched if _is_num(r.get("pm10"))]
-    o3_vals = [float(r["o3"]) for r in matched if _is_num(r.get("o3"))]
-    no2_vals = [float(r["no2"]) for r in matched if _is_num(r.get("no2"))]
-    return {
-        "aqi": aqi,
-        "pm25": round(sum(pm25_vals) / len(pm25_vals), 1) if pm25_vals else 12.0,
-        "pm10": round(sum(pm10_vals) / len(pm10_vals), 1) if pm10_vals else 24.0,
-        "ozone": round(sum(o3_vals) / len(o3_vals), 1) if o3_vals else 35.0,
-        "no2": round(sum(no2_vals) / len(no2_vals), 1) if no2_vals else 10.0,
-    }
+    if matched:
+        aqi = round(sum(float(r["aqi"]) for r in matched) / len(matched), 1)
+        pm25_vals = [float(r["pm2.5"]) for r in matched if _is_num(r.get("pm2.5"))]
+        pm10_vals = [float(r["pm10"]) for r in matched if _is_num(r.get("pm10"))]
+        o3_vals = [float(r["o3"]) for r in matched if _is_num(r.get("o3"))]
+        no2_vals = [float(r["no2"]) for r in matched if _is_num(r.get("no2"))]
+        return {
+            "aqi": aqi,
+            "pm25": round(sum(pm25_vals) / len(pm25_vals), 1) if pm25_vals else 12.0,
+            "pm10": round(sum(pm10_vals) / len(pm10_vals), 1) if pm10_vals else 24.0,
+            "ozone": round(sum(o3_vals) / len(o3_vals), 1) if o3_vals else 35.0,
+            "no2": round(sum(no2_vals) / len(no2_vals), 1) if no2_vals else 10.0,
+        }
 
-
-def _is_num(val):
-    try:
-        float(val)
-        return True
-    except (TypeError, ValueError):
-        return False
+    if lat is not None and lon is not None:
+        try:
+            waqi = _fetch_json_loose(WAQI_GEO_URL.format(lat=lat, lon=lon))
+            if waqi.get("status") == "ok":
+                d = waqi.get("data") or {}
+                iaqi = d.get("iaqi") or {}
+                aqi_num = float(d.get("aqi"))
+                return {
+                    "aqi": round(aqi_num, 1),
+                    "pm25": round(float((iaqi.get("pm25") or {}).get("v", 12.0)), 1),
+                    "pm10": round(float((iaqi.get("pm10") or {}).get("v", 24.0)), 1),
+                    "ozone": round(float((iaqi.get("o3") or {}).get("v", 35.0)), 1),
+                    "no2": round(float((iaqi.get("no2") or {}).get("v", 10.0)), 1),
+                }
+        except Exception as error:
+            app.logger.warning("WAQI fallback failed: %s", error)
+    return None
 
 
 def _estimate_uv(dt, lat, cloud_cover=50.0, is_rain=False):
     import math
     if not (6 <= dt.hour < 18):
         return 0.0
-    # 依台灣緯度與當前太陽仰角推算晴空最大 UVI，再依雲量與降雨衰減
     solar_progress = math.sin(math.pi * (dt.hour + dt.minute / 60.0 - 6.0) / 12.0)
     lat_factor = max(0.75, 1.15 - (lat - 22.0) * 0.05)
     clear_sky_uv = 9.5 * lat_factor * max(0.0, solar_progress)
     cloud_factor = 0.45 if is_rain else max(0.35, 1.0 - (number(cloud_cover, 50.0) / 100.0) * 0.55)
     return round(clear_sky_uv * cloud_factor, 1)
+
 
 MET_SYMBOL_MAP = {
     "clearsky": (0, "晴朗", "sun"),
@@ -481,7 +510,7 @@ def _build_from_met_no(key, city):
         now, city["lat"], cloud_cover, weather["icon"] in ("rain", "storm")
     )
 
-    air_real = _fetch_taiwan_aqi(city["name"]) or {
+    air_real = _fetch_taiwan_aqi(city["name"], city["lat"], city["lon"]) or {
         "aqi": 38, "pm25": 11.0, "pm10": 22.0, "ozone": 35.0, "no2": 12.0
     }
     aqi_val = air_real["aqi"]
@@ -577,7 +606,7 @@ def _build_from_met_no(key, city):
             "uv": level_for(uv_val, UV_LEVELS),
         },
         "hourly": hourly,
-        "source": "met.no+moenv",
+        "source": "met.no+moenv/waqi",
     }
 
 
@@ -757,7 +786,6 @@ def build_voice_context(weather_data=None, agenda=None, news=None, news_digest=N
 
     digest = news_digest or {}
     if not digest:
-        # fallback from single-category payload
         headlines = ((news or {}).get("items") or [])[:3]
         cat = clean_text((news or {}).get("category"), 20).lower()
         titles = [clean_text(x.get("title"), 60) for x in headlines]
@@ -766,6 +794,7 @@ def build_voice_context(weather_data=None, agenda=None, news=None, news_digest=N
             digest[cat] = titles
         else:
             digest["taiwan"] = titles
+
     def fmt(names):
         names = [clean_text(x, 60) for x in (names or []) if clean_text(x, 60)]
         return "；".join(names[:2]) if names else "目前沒有摘要"
@@ -971,21 +1000,21 @@ def calendar_data():
 
 NEWS_FEEDS = {
     "taiwan": {
-        "label": "\u53f0\u7063",
+        "label": "台灣",
         "sources": [
             {"name": "ETtoday", "url": "https://news.google.com/rss/search?q=site:ettoday.net&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"},
             {"name": "TVBS", "url": "https://news.google.com/rss/search?q=site:tvbs.com.tw&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"},
         ],
     },
     "world": {
-        "label": "\u570b\u969b",
+        "label": "國際",
         "sources": [
-            {"name": "BBC\u65b0\u805e", "url": "https://feeds.bbci.co.uk/zhongwen/trad/rss.xml"},
-            {"name": "BBC\u65b0\u805e", "url": "https://rsshub.app/bbc/chinese"},
+            {"name": "BBC新聞", "url": "https://feeds.bbci.co.uk/zhongwen/trad/rss.xml"},
+            {"name": "BBC新聞", "url": "https://rsshub.app/bbc/chinese"},
         ],
     },
     "tech": {
-        "label": "\u79d1\u6280",
+        "label": "科技",
         "sources": [
             {"name": "iThome", "url": "https://www.ithome.com.tw/rss"},
             {"name": "TechNews", "url": "https://technews.tw/feed/"},
@@ -995,25 +1024,25 @@ NEWS_FEEDS = {
 
 NEWS_FALLBACK = {
     "taiwan": [
-        {"title": "\u53f0\u7063\u5404\u5730\u5929\u6c23\u8f49\u7a69\uff0c\u9031\u672b\u7559\u610f\u65e5\u591c\u6eab\u5dee", "source": "ETtoday", "link": "https://www.ettoday.net/"},
-        {"title": "\u901a\u52e4\u5c16\u5cf0\u8def\u6cc1\u53d7\u95dc\u6ce8\uff0c\u516c\u5171\u904b\u8f38\u8abf\u6574\u8cc7\u8a0a\u4e00\u6b21\u770b", "source": "TVBS", "link": "https://news.tvbs.com.tw/"},
-        {"title": "\u751f\u6d3b\u7269\u50f9\u8207\u6c11\u751f\u8b70\u984c\u53d7\u95dc\u6ce8\uff0c\u6700\u65b0\u653f\u7b56\u52d5\u614b\u6574\u7406", "source": "ETtoday", "link": "https://www.ettoday.net/"},
-        {"title": "\u570b\u5167\u7522\u696d\u52d5\u614b\u6301\u7e8c\u66f4\u65b0\uff0c\u4eba\u529b\u9700\u6c42\u6210\u70ba\u5e02\u5834\u7126\u9ede", "source": "TVBS", "link": "https://news.tvbs.com.tw/"},
-        {"title": "\u5730\u65b9\u91cd\u5927\u65b0\u805e\u6574\u7406\uff0c\u638c\u63e1\u4eca\u65e5\u53f0\u7063\u91cd\u9ede\u4e8b\u4ef6", "source": "ETtoday", "link": "https://www.ettoday.net/"},
+        {"title": "台灣各地天氣轉穩，週末留意日夜溫差", "source": "ETtoday", "link": "https://www.ettoday.net/"},
+        {"title": "通勤尖峰路況受關注，公共運輸調整資訊一次看", "source": "TVBS", "link": "https://news.tvbs.com.tw/"},
+        {"title": "生活物價與民生議題受關注，最新政策動態整理", "source": "ETtoday", "link": "https://www.ettoday.net/"},
+        {"title": "國內產業動態持續更新，人力需求成為市場焦點", "source": "TVBS", "link": "https://news.tvbs.com.tw/"},
+        {"title": "地方重大新聞整理，掌握今日台灣重點事件", "source": "ETtoday", "link": "https://www.ettoday.net/"},
     ],
     "world": [
-        {"title": "\u5168\u7403\u5e02\u5834\u95dc\u6ce8\u4e3b\u8981\u592e\u884c\u653f\u7b56\u8d70\u5411\uff0c\u570b\u969b\u5c40\u52e2\u6301\u7e8c\u8b8a\u52d5", "source": "BBC\u65b0\u805e", "link": "https://www.bbc.com/zhongwen/trad"},
-        {"title": "\u570b\u969b\u80fd\u6e90\u8207\u5730\u7de3\u653f\u6cbb\u8b70\u984c\u5347\u6eab\uff0c\u5404\u570b\u5c55\u958b\u65b0\u4e00\u8f2a\u5354\u5546", "source": "BBC\u65b0\u805e", "link": "https://www.bbc.com/zhongwen/trad"},
-        {"title": "\u5168\u7403\u6c23\u5019\u8b70\u984c\u518d\u53d7\u8a0e\u8ad6\uff0c\u5404\u5730\u63a8\u52d5\u6e1b\u78b3\u65b0\u63aa\u65bd", "source": "BBC\u65b0\u805e", "link": "https://www.bbc.com/zhongwen/trad"},
-        {"title": "\u570b\u969b\u79d1\u6280\u8207\u7522\u696d\u5e03\u5c40\u8abf\u6574\uff0c\u4f9b\u61c9\u93c8\u8b8a\u5316\u53d7\u77da\u76ee", "source": "BBC\u65b0\u805e", "link": "https://www.bbc.com/zhongwen/trad"},
-        {"title": "\u4e16\u754c\u5404\u5730\u91cd\u5927\u65b0\u805e\u6574\u7406\uff0c\u5feb\u901f\u638c\u63e1\u570b\u969b\u7126\u9ede", "source": "BBC\u65b0\u805e", "link": "https://www.bbc.com/zhongwen/trad"},
+        {"title": "全球市場關注主要央行政策走向，國際局勢持續變動", "source": "BBC新聞", "link": "https://www.bbc.com/zhongwen/trad"},
+        {"title": "國際能源與地緣政治議題升溫，各國展開新一輪協商", "source": "BBC新聞", "link": "https://www.bbc.com/zhongwen/trad"},
+        {"title": "全球氣候議題再受討論，各地推動減碳新措施", "source": "BBC新聞", "link": "https://www.bbc.com/zhongwen/trad"},
+        {"title": "國際科技與產業布局調整，供應鏈變化受矚目", "source": "BBC新聞", "link": "https://www.bbc.com/zhongwen/trad"},
+        {"title": "世界各地重大新聞整理，快速掌握國際焦點", "source": "BBC新聞", "link": "https://www.bbc.com/zhongwen/trad"},
     ],
     "tech": [
-        {"title": "\u751f\u6210\u5f0f AI \u61c9\u7528\u6301\u7e8c\u64f4\u5c55\uff0c\u88dd\u7f6e\u7aef\u8207\u96f2\u7aef\u6574\u5408\u6210\u8da8\u52e2", "source": "iThome", "link": "https://www.ithome.com.tw/"},
-        {"title": "\u65b0\u4e00\u4ee3\u6a21\u578b\u5f37\u5316\u591a\u6a21\u614b\u7406\u89e3\uff0c\u667a\u6167\u61c9\u7528\u5834\u666f\u518d\u64f4\u5927", "source": "TechNews", "link": "https://technews.tw/"},
-        {"title": "\u667a\u6167\u5bb6\u5c45\u88dd\u7f6e\u6574\u5408\u8da8\u52e2\u660e\u986f\uff0c\u8de8\u5e73\u53f0\u9023\u52d5\u6210\u4e3b\u6d41", "source": "iThome", "link": "https://www.ithome.com.tw/"},
-        {"title": "\u7a7f\u6234\u8207\u611f\u6e2c\u6280\u8853\u9032\u6b65\uff0c\u5065\u5eb7\u76e3\u6e2c\u61c9\u7528\u66f4\u666e\u53ca", "source": "TechNews", "link": "https://technews.tw/"},
-        {"title": "\u79d1\u6280\u7522\u696d\u95dc\u6ce8\u8cc7\u5b89\u8207 AI \u6cbb\u7406\uff0c\u4f01\u696d\u52a0\u901f\u5e03\u5c40", "source": "iThome", "link": "https://www.ithome.com.tw/"},
+        {"title": "生成式 AI 應用持續擴展，裝置端與雲端整合成趨勢", "source": "iThome", "link": "https://www.ithome.com.tw/"},
+        {"title": "新一代模型強化多模態理解，智慧應用場景再擴大", "source": "TechNews", "link": "https://technews.tw/"},
+        {"title": "智慧家居裝置整合趨勢明顯，跨平台連動成主流", "source": "iThome", "link": "https://www.ithome.com.tw/"},
+        {"title": "穿戴與感測技術進步，健康監測應用更普及", "source": "TechNews", "link": "https://technews.tw/"},
+        {"title": "科技產業關注資安與 AI 治理，企業加速布局", "source": "iThome", "link": "https://www.ithome.com.tw/"},
     ],
 }
 
@@ -1022,25 +1051,24 @@ def _clean_news_title(value):
     title = clean_text(value, 180)
     if not title:
         return ""
-    # Remove common source suffixes and editorial/category tails.
     source_names = [
-        "ETtoday\u65b0\u805e\u96f2", "ETtoday",
-        "TVBS \u65b0\u805e\u7db2", "TVBS\u65b0\u805e\u7db2", "TVBS \u65b0\u805e", "TVBS\u65b0\u805e", "TVBS",
-        "BBC News \u4e2d\u6587", "BBC\u4e2d\u6587\u7db2", "BBC\u4e2d\u6587", "BBC\u65b0\u805e",
-        "\u4e2d\u592e\u793e", "iThome", "TechNews \u79d1\u6280\u65b0\u5831", "TechNews"
+        "ETtoday新聞雲", "ETtoday",
+        "TVBS 新聞網", "TVBS新聞網", "TVBS 新聞", "TVBS新聞", "TVBS",
+        "BBC News 中文", "BBC中文網", "BBC中文", "BBC新聞",
+        "中央社", "iThome", "TechNews 科技新報", "TechNews"
     ]
-    for sep in (" | ", "\uff5c", " - "):
+    for sep in (" | ", "｜", " - "):
         if sep in title:
             head, tail = title.rsplit(sep, 1)
             tail_s = tail.strip().lower()
             if sep != " - " or any(tail_s == s.lower() or tail_s.startswith(s.lower()) for s in source_names) or len(tail.strip()) <= 12:
                 title = head.strip()
     for name in source_names:
-        for sep in (" - ", " | ", "\uff5c"):
+        for sep in (" - ", " | ", "｜"):
             suffix = f"{sep}{name}"
             if title.lower().endswith(suffix.lower()):
                 title = title[: -len(suffix)].strip()
-    title = re.sub(r"\s+", " ", title).strip(" -|\uff5c")
+    title = re.sub(r"\s+", " ", title).strip(" -|｜")
     return clean_text(title, 120)
 
 
@@ -1090,7 +1118,6 @@ def _format_news_time(value):
 
 def fetch_news_feed(category):
     import xml.etree.ElementTree as ET
-    from email.utils import parsedate_to_datetime
 
     category = category if category in NEWS_FEEDS else "taiwan"
     feed = NEWS_FEEDS[category]
@@ -1101,7 +1128,7 @@ def fetch_news_feed(category):
     def add_item(title, link, source, pub_text=""):
         title = _clean_news_title(title)
         link = clean_text(link, 500)
-        source = clean_text(source, 40) or clean_text(source_name_default, 40) or clean_text(feed.get("label"), 40) or "??"
+        source = clean_text(source, 40) or clean_text(source_name_default, 40) or clean_text(feed.get("label"), 40) or "新聞"
         key_link = link.lower()
         key_title = title.lower()
         if not title or not link:
@@ -1124,10 +1151,10 @@ def fetch_news_feed(category):
             "_sort_ts": int(dt.timestamp())
         })
 
-    source_name_default = feed.get("label") or "??"
+    source_name_default = feed.get("label") or "新聞"
     for src in feed.get("sources", []):
         url = src.get("url", "")
-        source_name = clean_text(src.get("name"), 40) or clean_text(feed.get("label"), 40) or "??"
+        source_name = clean_text(src.get("name"), 40) or clean_text(feed.get("label"), 40) or "新聞"
         if not url:
             continue
         try:
@@ -1136,7 +1163,6 @@ def fetch_news_feed(category):
             root = ET.fromstring(response.content)
             rss_items = root.findall('.//item')
             if not rss_items:
-                # Atom fallback
                 ns = {'a': 'http://www.w3.org/2005/Atom'}
                 rss_items = root.findall('.//a:entry', ns)
             for item in rss_items:
@@ -1166,7 +1192,7 @@ def fetch_news_feed(category):
                 "id": f"news-fallback-{category}-{i+1}",
                 "title": _clean_news_title(story.get("title", "")),
                 "link": clean_text(story.get("link", ""), 500),
-                "source": clean_text(story.get("source", ""), 40) or (NEWS_FEEDS.get(category, {}).get("label") or "??"),
+                "source": clean_text(story.get("source", ""), 40) or (NEWS_FEEDS.get(category, {}).get("label") or "新聞"),
                 "time": dt.strftime("%H:%M"),
                 "published_at": published_at,
                 "summary": "",
@@ -1205,41 +1231,41 @@ _ENGLISH_CACHE = {"date": None, "data": None}
 _ENGLISH_FALLBACK = [
     {
         "word": "Resilience",
-        "phonetic": "/r\u026a\u02c8z\u026ali\u0259ns/",
+        "phonetic": "/rɪˈzɪliəns/",
         "part_of_speech": "n.",
-        "translation": "\u97cc\u6027\uff1b\u5f48\u529b\uff1b\u6062\u5fa9\u529b",
+        "translation": "韌性；彈力；恢復力",
         "sentence": "Building resilience helps you deal with challenges.",
-        "sentence_cn": "\u57f9\u990a\u97cc\u6027\u6709\u52a9\u65bc\u4f60\u61c9\u5c0d\u6311\u6230\u3002",
+        "sentence_cn": "培養韌性有助於你應對挑戰。",
         "cards": [
-            {"word": "Adaptability", "pos": "n.", "meaning": "\u9069\u61c9\u80fd\u529b"},
-            {"word": "Perseverance", "pos": "n.", "meaning": "\u5805\u6301\u4e0d\u61c8"},
-            {"word": "Fortitude", "pos": "n.", "meaning": "\u525b\u6bc5\u5805\u97cc"}
+            {"word": "Adaptability", "pos": "n.", "meaning": "適應能力"},
+            {"word": "Perseverance", "pos": "n.", "meaning": "堅持不懈"},
+            {"word": "Fortitude", "pos": "n.", "meaning": "剛毅堅韌"}
         ],
     },
     {
         "word": "Clarity",
-        "phonetic": "/\u02c8kl\u00e6r\u0259ti/",
+        "phonetic": "/ˈklærəti/",
         "part_of_speech": "n.",
-        "translation": "\u6e05\u6670\uff1b\u660e\u78ba",
+        "translation": "清晰；明確",
         "sentence": "Clear goals bring clarity to your daily decisions.",
-        "sentence_cn": "\u6e05\u695a\u7684\u76ee\u6a19\u80fd\u8b93\u4f60\u7684\u65e5\u5e38\u6c7a\u7b56\u66f4\u660e\u78ba\u3002",
+        "sentence_cn": "清楚的目標能讓你的日常決策更明確。",
         "cards": [
-            {"word": "Focus", "pos": "n.", "meaning": "\u5c08\u6ce8"},
-            {"word": "Precision", "pos": "n.", "meaning": "\u7cbe\u6e96"},
-            {"word": "Insight", "pos": "n.", "meaning": "\u6d1e\u5bdf\u529b"}
+            {"word": "Focus", "pos": "n.", "meaning": "專注"},
+            {"word": "Precision", "pos": "n.", "meaning": "精準"},
+            {"word": "Insight", "pos": "n.", "meaning": "洞察力"}
         ],
     },
     {
         "word": "Momentum",
-        "phonetic": "/mo\u028a\u02c8ment\u0259m/",
+        "phonetic": "/moʊˈmentəm/",
         "part_of_speech": "n.",
-        "translation": "\u52d5\u80fd\uff1b\u63a8\u9032\u529b",
+        "translation": "動能；推進力",
         "sentence": "Small wins can build momentum for bigger goals.",
-        "sentence_cn": "\u5c0f\u5c0f\u7684\u6210\u529f\u80fd\u70ba\u66f4\u5927\u7684\u76ee\u6a19\u7d2f\u7a4d\u52d5\u80fd\u3002",
+        "sentence_cn": "小小的成功能為更大的目標累積動能。",
         "cards": [
-            {"word": "Progress", "pos": "n.", "meaning": "\u9032\u5c55"},
-            {"word": "Drive", "pos": "n.", "meaning": "\u52d5\u529b"},
-            {"word": "Consistency", "pos": "n.", "meaning": "\u4e00\u81f4\u6027\uff1b\u6301\u7e8c"}
+            {"word": "Progress", "pos": "n.", "meaning": "進展"},
+            {"word": "Drive", "pos": "n.", "meaning": "動力"},
+            {"word": "Consistency", "pos": "n.", "meaning": "一致性；持續"}
         ],
     },
 ]
@@ -1343,7 +1369,7 @@ def english_data(force=False):
         prompt = (
             "Generate one practical daily English learning item for a Taiwanese learner. "
             "Return ONLY valid JSON with this exact shape: "
-            '{"kind":"DAILY WORD or DAILY PHRASE","word":"English word or phrase","phonetic":"IPA or easy phonetic","part_of_speech":"n./v./adj./phrase","translation":"Traditional Chinese meaning","sentence":"One practical English example sentence","sentence_cn":"Traditional Chinese translation of the sentence","cards":[{"word":"related word 1","pos":"n.","meaning":"??????"},{"word":"related word 2","pos":"n.","meaning":"??????"},{"word":"related word 3","pos":"n.","meaning":"??????"}]} '
+            '{"kind":"DAILY WORD or DAILY PHRASE","word":"English word or phrase","phonetic":"IPA or easy phonetic","part_of_speech":"n./v./adj./phrase","translation":"Traditional Chinese meaning","sentence":"One practical English example sentence","sentence_cn":"Traditional Chinese translation of the sentence","cards":[{"word":"related word 1","pos":"n.","meaning":"繁中意思"},{"word":"related word 2","pos":"n.","meaning":"繁中意思"},{"word":"related word 3","pos":"n.","meaning":"繁中意思"}]} '
             f"Date: {today}. Make it useful and natural. No markdown."
         )
         try:
@@ -1992,7 +2018,6 @@ def chat():
     english = payload.get("english") or english_data()
     system = payload.get("system") or system_data()
     news_digest = news_digest_for_chat(max_items=2)
-    # allow client-provided single-category news to enrich digest
     payload_news = payload.get("news") or {}
     if isinstance(payload_news, dict):
         cat = clean_text(payload_news.get("category"), 20).lower()
@@ -2008,6 +2033,7 @@ def chat():
         "ssml": build_ssml(answer),
         "voice": REALTIME_VOICE,
     })
+
 
 @app.route("/api/environment", methods=["GET"])
 def get_environment():
@@ -2153,7 +2179,7 @@ def realtime_session():
     instructions = build_voice_instructions(weather_data, agenda, news, scene, news_digest=digest)
     session = {
         "model": "gpt-4o-realtime-preview",
-        "voice": REALTIME_VOICE,  # shimmer: 繁中語調自然、親切
+        "voice": REALTIME_VOICE,
         "modalities": ["audio", "text"],
         "instructions": instructions,
         "input_audio_transcription": {"model": "whisper-1"},
