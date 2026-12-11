@@ -208,6 +208,70 @@ AIR_URL = (
 )
 
 MET_NO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat}&lon={lon}"
+MOENV_AQI_URL = (
+    "https://data.moenv.gov.tw/api/v2/aqx_p_432"
+    "?api_key=e8dd42e6-9b8b-43f8-991e-b3dee723a52d&limit=100&format=JSON"
+)
+_MOENV_CACHE = {"at": 0.0, "records": []}
+
+
+def _fetch_taiwan_aqi(city_name):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        records = list(_MOENV_CACHE["records"])
+        fresh = bool(records) and (now - _MOENV_CACHE["at"] < CACHE_TTL)
+    if not fresh:
+        try:
+            data = fetch_json(MOENV_AQI_URL)
+            records = data.get("records") or []
+            if records:
+                with _CACHE_LOCK:
+                    _MOENV_CACHE["at"] = now
+                    _MOENV_CACHE["records"] = records
+        except Exception as error:
+            app.logger.warning("MOENV AQI fetch failed: %s", error)
+
+    target = city_name.replace("臺", "台")
+    matched = [
+        r for r in records
+        if str(r.get("county") or "").replace("臺", "台") == target
+        and str(r.get("aqi") or "").isdigit()
+    ]
+    if not matched:
+        return None
+    # 取該縣市有效測站的平均值
+    aqi = round(sum(float(r["aqi"]) for r in matched) / len(matched), 1)
+    pm25_vals = [float(r["pm2.5"]) for r in matched if _is_num(r.get("pm2.5"))]
+    pm10_vals = [float(r["pm10"]) for r in matched if _is_num(r.get("pm10"))]
+    o3_vals = [float(r["o3"]) for r in matched if _is_num(r.get("o3"))]
+    no2_vals = [float(r["no2"]) for r in matched if _is_num(r.get("no2"))]
+    return {
+        "aqi": aqi,
+        "pm25": round(sum(pm25_vals) / len(pm25_vals), 1) if pm25_vals else 12.0,
+        "pm10": round(sum(pm10_vals) / len(pm10_vals), 1) if pm10_vals else 24.0,
+        "ozone": round(sum(o3_vals) / len(o3_vals), 1) if o3_vals else 35.0,
+        "no2": round(sum(no2_vals) / len(no2_vals), 1) if no2_vals else 10.0,
+    }
+
+
+def _is_num(val):
+    try:
+        float(val)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _estimate_uv(dt, lat, cloud_cover=50.0, is_rain=False):
+    import math
+    if not (6 <= dt.hour < 18):
+        return 0.0
+    # 依台灣緯度與當前太陽仰角推算晴空最大 UVI，再依雲量與降雨衰減
+    solar_progress = math.sin(math.pi * (dt.hour + dt.minute / 60.0 - 6.0) / 12.0)
+    lat_factor = max(0.75, 1.15 - (lat - 22.0) * 0.05)
+    clear_sky_uv = 9.5 * lat_factor * max(0.0, solar_progress)
+    cloud_factor = 0.45 if is_rain else max(0.35, 1.0 - (number(cloud_cover, 50.0) / 100.0) * 0.55)
+    return round(clear_sky_uv * cloud_factor, 1)
 
 MET_SYMBOL_MAP = {
     "clearsky": (0, "晴朗", "sun"),
@@ -406,11 +470,21 @@ def _build_from_met_no(key, city):
 
     temp = number(inst.get("air_temperature"), 22.0)
     humidity = number(inst.get("relative_humidity"), 65.0)
+    cloud_cover = number(inst.get("cloud_area_fraction"), 50.0)
     wind_ms = number(inst.get("wind_speed"), 2.0)
     wind_kmh = round(wind_ms * 3.6, 1)
     gust_kmh = round(number(inst.get("wind_speed_of_gust"), wind_ms * 1.4) * 3.6, 1)
     precip = number(((next1.get("details") or {}).get("precipitation_amount")), 0.0)
-    uv_val = number(inst.get("ultraviolet_index_clear_sky"), 3.0 if is_day else 0.0)
+
+    raw_uv = inst.get("ultraviolet_index_clear_sky")
+    uv_val = number(raw_uv) if raw_uv is not None else _estimate_uv(
+        now, city["lat"], cloud_cover, weather["icon"] in ("rain", "storm")
+    )
+
+    air_real = _fetch_taiwan_aqi(city["name"]) or {
+        "aqi": 38, "pm25": 11.0, "pm10": 22.0, "ozone": 35.0, "no2": 12.0
+    }
+    aqi_val = air_real["aqi"]
 
     hourly = []
     temps_24 = []
@@ -447,21 +521,24 @@ def _build_from_met_no(key, city):
         if len(hourly) < 9:
             sym = (n1.get("summary") or n6.get("summary") or {}).get("symbol_code", symbol)
             w_code, h_weather = _met_symbol_info(sym, 6 <= dt.hour < 18)
+            h_cloud = number(det.get("cloud_area_fraction"), cloud_cover)
+            h_uv = number(det.get("ultraviolet_index_clear_sky")) if det.get("ultraviolet_index_clear_sky") is not None else _estimate_uv(
+                dt, city["lat"], h_cloud, h_weather["icon"] in ("rain", "storm")
+            )
             hourly.append({
                 "time": dt.strftime("%H:%M"),
                 "temp": t_val,
                 "rain_prob": r_prob,
                 "weather_code": w_code,
                 "weather": h_weather,
-                "uv_index": number(det.get("ultraviolet_index_clear_sky"), 2.0 if 6 <= dt.hour < 18 else 0.0),
-                "aqi": 38,
-                "pm25": 11.0,
+                "uv_index": h_uv,
+                "aqi": aqi_val,
+                "pm25": air_real["pm25"],
                 "gust": g_val,
             })
 
     max_t = max(temps_24) if temps_24 else round(temp + 2.5, 1)
     min_t = min(temps_24) if temps_24 else round(temp - 2.5, 1)
-    aqi_val = 38
 
     return {
         "city": city["name"],
@@ -479,10 +556,10 @@ def _build_from_met_no(key, city):
             "weather_icon": weather["icon"],
             "uv_index": uv_val,
             "aqi": aqi_val,
-            "pm25": 11.0,
-            "pm10": 22.0,
-            "ozone": 35.0,
-            "nitrogen_dioxide": 12.0,
+            "pm25": air_real["pm25"],
+            "pm10": air_real["pm10"],
+            "ozone": air_real["ozone"],
+            "nitrogen_dioxide": air_real["no2"],
         },
         "daily": {
             "max": max_t,
@@ -500,7 +577,7 @@ def _build_from_met_no(key, city):
             "uv": level_for(uv_val, UV_LEVELS),
         },
         "hourly": hourly,
-        "source": "met.no",
+        "source": "met.no+moenv",
     }
 
 
