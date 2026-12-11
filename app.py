@@ -68,8 +68,9 @@ def gemini_client():
         return _GEMINI_CLIENT
     if genai is None:
         return None
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     try:
-        _GEMINI_CLIENT = genai.Client()
+        _GEMINI_CLIENT = genai.Client(api_key=api_key) if api_key else genai.Client()
     except Exception as error:
         app.logger.warning("Gemini client init failed: %s", error)
         _GEMINI_CLIENT = None
@@ -206,9 +207,30 @@ AIR_URL = (
     "&timezone=Asia%2FTaipei&forecast_days=2"
 )
 
+MET_NO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat}&lon={lon}"
 
-def fetch_json(url):
-    response = requests.get(url, timeout=8)
+MET_SYMBOL_MAP = {
+    "clearsky": (0, "晴朗", "sun"),
+    "fair": (1, "大致晴朗", "sun-cloud"),
+    "partlycloudy": (2, "局部多雲", "sun-cloud"),
+    "cloudy": (3, "陰時多雲", "cloud"),
+    "fog": (45, "有霧", "fog"),
+    "lightrain": (61, "小雨", "rain"),
+    "rain": (63, "中雨", "rain"),
+    "heavyrain": (65, "大雨", "rain"),
+    "lightrainshowers": (80, "陣雨", "rain"),
+    "rainshowers": (81, "陣雨", "rain"),
+    "heavyrainshowers": (82, "強陣雨", "rain"),
+    "rainandthunder": (95, "雷雨", "storm"),
+    "heavyrainandthunder": (95, "雷雨", "storm"),
+}
+
+
+def fetch_json(url, headers=None):
+    req_headers = {"User-Agent": "ModernMagicMirror/1.0 (github.com/znn-07/modern-magic-mirror)"}
+    if headers:
+        req_headers.update(headers)
+    response = requests.get(url, timeout=10, headers=req_headers)
     response.raise_for_status()
     return response.json()
 
@@ -358,9 +380,138 @@ def _peak(sequence, times, start, end):
     return (best_value if best_value is not None else 0), (best_time or "--:--")
 
 
+def _met_symbol_info(symbol_code, is_day=True):
+    base = str(symbol_code or "partlycloudy").split("_")[0]
+    code, label, icon = MET_SYMBOL_MAP.get(base, (2, "局部多雲", "sun-cloud"))
+    if not is_day and icon in ("sun", "sun-cloud"):
+        icon = "moon"
+        label = "夜間晴朗" if code == 0 else "夜間多雲"
+    return code, {"label": label, "icon": icon}
+
+
+def _build_from_met_no(key, city):
+    raw = fetch_json(MET_NO_URL.format(lat=city["lat"], lon=city["lon"]))
+    series = ((raw.get("properties") or {}).get("timeseries")) or []
+    if not series:
+        raise RuntimeError("MET Norway 回傳空資料")
+
+    now = datetime.now(TAIPEI_TZ)
+    is_day = 6 <= now.hour < 18
+    first = series[0]
+    inst = ((first.get("data") or {}).get("instant") or {}).get("details") or {}
+    next1 = ((first.get("data") or {}).get("next_1_hours")) or {}
+    next6 = ((first.get("data") or {}).get("next_6_hours")) or {}
+    symbol = (next1.get("summary") or next6.get("summary") or {}).get("symbol_code", "partlycloudy")
+    _, weather = _met_symbol_info(symbol, is_day)
+
+    temp = number(inst.get("air_temperature"), 22.0)
+    humidity = number(inst.get("relative_humidity"), 65.0)
+    wind_ms = number(inst.get("wind_speed"), 2.0)
+    wind_kmh = round(wind_ms * 3.6, 1)
+    gust_kmh = round(number(inst.get("wind_speed_of_gust"), wind_ms * 1.4) * 3.6, 1)
+    precip = number(((next1.get("details") or {}).get("precipitation_amount")), 0.0)
+    uv_val = number(inst.get("ultraviolet_index_clear_sky"), 3.0 if is_day else 0.0)
+
+    hourly = []
+    temps_24 = []
+    rain_peak = 0.0
+    rain_peak_time = "--:--"
+    gust_peak = gust_kmh
+    gust_peak_time = now.strftime("%H:00")
+
+    for entry in series[:24]:
+        ts_str = entry.get("time") or ""
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(TAIPEI_TZ)
+        except Exception:
+            continue
+        det = ((entry.get("data") or {}).get("instant") or {}).get("details") or {}
+        n1 = ((entry.get("data") or {}).get("next_1_hours")) or {}
+        n6 = ((entry.get("data") or {}).get("next_6_hours")) or {}
+        t_val = number(det.get("air_temperature"), temp)
+        temps_24.append(t_val)
+        p_amt = number(((n1.get("details") or n6.get("details") or {}).get("precipitation_amount")), 0.0)
+        r_prob = number(
+            ((n1.get("details") or n6.get("details") or {}).get("probability_of_precipitation")),
+            65.0 if p_amt > 0.2 else 15.0,
+        )
+        g_val = round(number(det.get("wind_speed_of_gust"), number(det.get("wind_speed"), 2.0) * 1.4) * 3.6, 1)
+
+        if r_prob > rain_peak:
+            rain_peak = r_prob
+            rain_peak_time = dt.strftime("%H:%M")
+        if g_val > gust_peak:
+            gust_peak = g_val
+            gust_peak_time = dt.strftime("%H:%M")
+
+        if len(hourly) < 9:
+            sym = (n1.get("summary") or n6.get("summary") or {}).get("symbol_code", symbol)
+            w_code, h_weather = _met_symbol_info(sym, 6 <= dt.hour < 18)
+            hourly.append({
+                "time": dt.strftime("%H:%M"),
+                "temp": t_val,
+                "rain_prob": r_prob,
+                "weather_code": w_code,
+                "weather": h_weather,
+                "uv_index": number(det.get("ultraviolet_index_clear_sky"), 2.0 if 6 <= dt.hour < 18 else 0.0),
+                "aqi": 38,
+                "pm25": 11.0,
+                "gust": g_val,
+            })
+
+    max_t = max(temps_24) if temps_24 else round(temp + 2.5, 1)
+    min_t = min(temps_24) if temps_24 else round(temp - 2.5, 1)
+    aqi_val = 38
+
+    return {
+        "city": city["name"],
+        "city_key": key,
+        "updated_at": now.isoformat(timespec="minutes"),
+        "current": {
+            "temp": temp,
+            "feels_like": round(temp - (0.5 if wind_kmh > 15 else 0.0), 1),
+            "humidity": humidity,
+            "precipitation": precip,
+            "wind_speed": wind_kmh,
+            "wind_gust": gust_kmh,
+            "is_day": is_day,
+            "weather_label": weather["label"],
+            "weather_icon": weather["icon"],
+            "uv_index": uv_val,
+            "aqi": aqi_val,
+            "pm25": 11.0,
+            "pm10": 22.0,
+            "ozone": 35.0,
+            "nitrogen_dioxide": 12.0,
+        },
+        "daily": {
+            "max": max_t,
+            "min": min_t,
+            "rain_prob": rain_peak,
+            "rain_peak": rain_peak,
+            "rain_peak_time": rain_peak_time,
+            "gust_peak": gust_peak,
+            "gust_peak_time": gust_peak_time,
+            "sunrise": "06:28",
+            "sunset": "17:12",
+        },
+        "ratings": {
+            "aqi": level_for(aqi_val, AQI_LEVELS),
+            "uv": level_for(uv_val, UV_LEVELS),
+        },
+        "hourly": hourly,
+        "source": "met.no",
+    }
+
+
 def build_environment(city_key="Taipei"):
     key = normalize_city(city_key)
     city = CITY_COORDINATES[key]
+    try:
+        return _build_from_met_no(key, city)
+    except Exception as met_error:
+        app.logger.warning("MET Norway failed for %s, fallback to Open-Meteo: %s", key, met_error)
+
     forecast = fetch_json(FORECAST_URL.format(lat=city["lat"], lon=city["lon"]))
     try:
         air = fetch_json(AIR_URL.format(lat=city["lat"], lon=city["lon"]))
@@ -479,10 +630,17 @@ def cached_environment(city_key, force=False):
         cached = _ENVIRONMENT_CACHE.get(key)
         if not force and cached and now - cached["at"] < CACHE_TTL:
             return cached["data"]
-    data = build_environment(key)
-    with _CACHE_LOCK:
-        _ENVIRONMENT_CACHE[key] = {"at": time.monotonic(), "data": data}
-    return data
+    try:
+        data = build_environment(key)
+        with _CACHE_LOCK:
+            _ENVIRONMENT_CACHE[key] = {"at": time.monotonic(), "data": data}
+        return data
+    except Exception as error:
+        with _CACHE_LOCK:
+            cached = _ENVIRONMENT_CACHE.get(key)
+            if cached:
+                return cached["data"]
+        raise error
 
 
 REALTIME_VOICE = "shimmer"
